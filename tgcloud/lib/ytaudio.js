@@ -5,7 +5,7 @@ import { downloads, errorLogs } from '../schema.js';
 import { ADMIN_TG_ID } from './config.js';
 
 export { ADMIN_TG_ID };
-const MAX_AUDIO_BYTES = 48 * 1024 * 1024; // 48 MB safety margin (limit 50 MB)
+const MAX_MEDIA_BYTES = 48 * 1024 * 1024; // 48 MB safety margin (limit 50 MB)
 
 // ─── YouTube Innertube API ───
 
@@ -87,55 +87,68 @@ export function extractVideoId(text) {
   return null;
 }
 
+const SLEEP_MS = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const MAX_PLAYER_ATTEMPTS = 2;
+
 /**
  * Panggil YouTube Innertube Player API.
- * Coba beberapa client config jika yang pertama diblokir.
+ * Coba beberapa client config dan lakukan 1x retry ringan jika gagal sementara.
  */
 async function fetchPlayerData(videoId) {
   let lastReason = 'Tidak diketahui';
 
-  for (const client of CLIENT_CONFIGS) {
-    const payload = client.buildPayload(videoId);
-
-    let res;
-    try {
-      res = await fetch(INNERTUBE_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': client.userAgent,
-        },
-        body: JSON.stringify(payload),
-      });
-    } catch (err) {
-      lastReason = `Koneksi gagal: ${err.message}`;
-      continue;
+  for (let attempt = 0; attempt < MAX_PLAYER_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await SLEEP_MS(600);
     }
 
-    if (!res.ok) {
-      lastReason = `HTTP ${res.status} ${res.statusText}`;
-      continue;
+    let shouldStopRetrying = false;
+
+    for (const client of CLIENT_CONFIGS) {
+      const payload = client.buildPayload(videoId);
+
+      let res;
+      try {
+        res = await fetch(INNERTUBE_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': client.userAgent,
+          },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        lastReason = `Koneksi gagal: ${err.message}`;
+        continue;
+      }
+
+      if (!res.ok) {
+        lastReason = `HTTP ${res.status} ${res.statusText}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const status = data.playabilityStatus?.status;
+
+      if (status === 'OK' && data.streamingData) {
+        return { ok: true, data, clientUsed: client.name };
+      }
+
+      // Catat alasan kegagalan
+      lastReason = data.playabilityStatus?.reason || `Status: ${status}`;
+
+      // Coba client berikutnya jika status mengindikasikan pembatasan/error sementara
+      if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || status === 'ERROR' || status === 'OK') {
+        continue;
+      }
+
+      shouldStopRetrying = true;
+      break;
     }
 
-    const data = await res.json();
-    const status = data.playabilityStatus?.status;
-
-    if (status === 'OK' && data.streamingData) {
-      return { ok: true, data, clientUsed: client.name };
+    if (shouldStopRetrying) {
+      return { ok: false, reason: lastReason };
     }
-
-    // Catat alasan kegagalan
-    lastReason = data.playabilityStatus?.reason || `Status: ${status}`;
-
-    // Coba client berikutnya jika status bukan OK
-    if (status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE' || status === 'ERROR') {
-      continue;
-    }
-
-    return {
-      ok: false,
-      reason: lastReason,
-    };
   }
 
   return {
@@ -145,15 +158,54 @@ async function fetchPlayerData(videoId) {
 }
 
 /**
- * Pilih stream audio terbaik dari streamingData.
- * Prioritas:
- * 1. Audio murni di adaptiveFormats dengan .url langsung
- * 2. Progressive format (itag 18 dll) dengan .url langsung (mengandung track AAC)
- * 3. URL terkunci cipher
+ * Pilih stream terbaik dari streamingData sesuai mode ('audio' | 'video').
+ * - Mode 'video': ambil dari formats progresif (video+audio MP4) agar siap putar tanpa ffmpeg.
+ * - Mode 'audio': prioritaskan adaptiveFormats audio murni, fallback ke formats progresif.
  */
-function pickBestAudio(streamingData) {
+function pickBestStream(streamingData, mode = 'audio') {
   const adaptive = streamingData?.adaptiveFormats || [];
   const formats = streamingData?.formats || [];
+
+  if (mode === 'video') {
+    const directProg = formats.filter((f) => f.url && !f.signatureCipher && !f.cipher);
+    if (directProg.length > 0) {
+      const mp4Prog = directProg.filter((f) => !f.mimeType || f.mimeType.includes('mp4'));
+      const pool = mp4Prog.length > 0 ? mp4Prog : directProg;
+
+      // Utamakan kualitas tertinggi yang muat batas Telegram; jika ukuran tidak diketahui/melebihi, fallback ke terkecil
+      const withinLimit = pool.filter(
+        (f) => f.contentLength && Number(f.contentLength) <= MAX_MEDIA_BYTES
+      );
+      const picked = withinLimit.length > 0
+        ? withinLimit.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+        : [...pool].sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0))[0];
+
+      return {
+        url: picked.url,
+        cipher: null,
+        itag: picked.itag,
+        mimeType: picked.mimeType || 'video/mp4',
+        bitrate: picked.bitrate,
+        contentLength: picked.contentLength ? Number(picked.contentLength) : null,
+        isProgressive: true,
+      };
+    }
+
+    const cipherProg = formats.find((f) => f.signatureCipher || f.cipher);
+    if (cipherProg) {
+      return {
+        url: null,
+        cipher: cipherProg.signatureCipher || cipherProg.cipher,
+        itag: cipherProg.itag,
+        mimeType: cipherProg.mimeType || 'video/mp4',
+        bitrate: cipherProg.bitrate,
+        contentLength: cipherProg.contentLength ? Number(cipherProg.contentLength) : null,
+        isProgressive: true,
+      };
+    }
+
+    return null;
+  }
 
   // 1. Cek audio murni di adaptiveFormats
   const audioStreams = adaptive.filter((f) => f.mimeType?.startsWith('audio/'));
@@ -168,6 +220,7 @@ function pickBestAudio(streamingData) {
       mimeType: picked.mimeType,
       bitrate: picked.bitrate,
       contentLength: picked.contentLength ? Number(picked.contentLength) : null,
+      isProgressive: false,
     };
   }
 
@@ -181,9 +234,10 @@ function pickBestAudio(streamingData) {
       url: picked.url,
       cipher: null,
       itag: picked.itag,
-      mimeType: 'audio/mp4', // Container MP4/AAC untuk Telegram sendAudio
+      mimeType: picked.mimeType || 'video/mp4',
       bitrate: picked.audioBitrate || 128000,
       contentLength: picked.contentLength ? Number(picked.contentLength) : null,
+      isProgressive: true,
     };
   }
 
@@ -197,6 +251,7 @@ function pickBestAudio(streamingData) {
       mimeType: cipherAudio.mimeType,
       bitrate: cipherAudio.bitrate,
       contentLength: cipherAudio.contentLength ? Number(cipherAudio.contentLength) : null,
+      isProgressive: false,
     };
   }
 
@@ -240,9 +295,186 @@ async function downloadAudioBytes(audioUrl) {
 }
 
 /**
- * Tentukan ekstensi file berdasarkan mimeType.
+ * Ekstrak stream audio AAC dari kontainer MP4 progresif ke format ADTS (.aac) murni
+ * tanpa re-encoding (lossless).
  */
-function audioExtension(mimeType) {
+function extractAacFromMp4(buf) {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  function parseBoxes(start, end) {
+    const boxes = [];
+    let o = start;
+    while (o + 8 <= end) {
+      let size = view.getUint32(o);
+      const type = String.fromCharCode(buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]);
+      if (size === 1) {
+        if (o + 16 > end) break;
+        size = Number(view.getBigUint64(o + 8));
+      } else if (size === 0) {
+        size = end - o;
+      }
+      if (size < 8 || o + size > end) break;
+      boxes.push({ type, size, start: o, end: o + size });
+      o += size;
+    }
+    return boxes;
+  }
+
+  const top = parseBoxes(0, buf.length);
+  const moov = top.find((b) => b.type === 'moov');
+  if (!moov) throw new Error('Format MP4 tidak memiliki moov header.');
+
+  const moovBoxes = parseBoxes(moov.start + 8, moov.end);
+  const traks = moovBoxes.filter((b) => b.type === 'trak');
+
+  let sounTrak = null;
+  for (const trak of traks) {
+    const mdia = parseBoxes(trak.start + 8, trak.end).find((b) => b.type === 'mdia');
+    if (!mdia) continue;
+    const hdlr = parseBoxes(mdia.start + 8, mdia.end).find((b) => b.type === 'hdlr');
+    if (!hdlr || hdlr.start + 20 > hdlr.end) continue;
+    const handler = String.fromCharCode(
+      buf[hdlr.start + 16],
+      buf[hdlr.start + 17],
+      buf[hdlr.start + 18],
+      buf[hdlr.start + 19]
+    );
+    if (handler === 'soun') {
+      sounTrak = trak;
+      break;
+    }
+  }
+
+  if (!sounTrak) throw new Error('Tidak ditemukan track audio di dalam file.');
+
+  const mdia = parseBoxes(sounTrak.start + 8, sounTrak.end).find((b) => b.type === 'mdia');
+  const minf = mdia && parseBoxes(mdia.start + 8, mdia.end).find((b) => b.type === 'minf');
+  const stbl = minf && parseBoxes(minf.start + 8, minf.end).find((b) => b.type === 'stbl');
+  if (!stbl) throw new Error('Struktur stbl audio tidak lengkap.');
+  const stblBoxes = parseBoxes(stbl.start + 8, stbl.end);
+
+  let profile = 1;
+  let sampleRateIdx = 4;
+  let channelConfig = 2;
+
+  let esdsPos = -1;
+  for (let i = sounTrak.start; i < sounTrak.end - 4; i++) {
+    if (buf[i] === 0x65 && buf[i + 1] === 0x73 && buf[i + 2] === 0x64 && buf[i + 3] === 0x73) {
+      esdsPos = i;
+      break;
+    }
+  }
+
+  if (esdsPos > 0) {
+    let ascOffset = esdsPos;
+    const searchLimit = Math.min(esdsPos + 60, sounTrak.end - 3);
+    while (ascOffset < searchLimit) {
+      if (buf[ascOffset] === 0x05) {
+        ascOffset += 2;
+        break;
+      }
+      ascOffset++;
+    }
+    if (ascOffset + 1 < sounTrak.end) {
+      const asc0 = buf[ascOffset];
+      const asc1 = buf[ascOffset + 1];
+      profile = (asc0 >> 3) - 1;
+      sampleRateIdx = ((asc0 & 0x07) << 1) | (asc1 >> 7);
+      channelConfig = (asc1 >> 3) & 0x0f;
+    }
+  }
+
+  const stsz = stblBoxes.find((b) => b.type === 'stsz');
+  const stco = stblBoxes.find((b) => b.type === 'stco') || stblBoxes.find((b) => b.type === 'co64');
+  const stsc = stblBoxes.find((b) => b.type === 'stsc');
+  if (!stsz || !stco || !stsc) throw new Error('Tabel sample MP4 tidak lengkap.');
+
+  const sampleSize = view.getUint32(stsz.start + 12);
+  const sampleCount = view.getUint32(stsz.start + 16);
+  const sampleSizes = [];
+  for (let i = 0; i < sampleCount; i++) {
+    sampleSizes.push(sampleSize > 0 ? sampleSize : view.getUint32(stsz.start + 20 + i * 4));
+  }
+
+  const is64 = stco.type === 'co64';
+  const chunkCount = view.getUint32(stco.start + 12);
+  const chunkOffsets = [];
+  for (let i = 0; i < chunkCount; i++) {
+    chunkOffsets.push(
+      is64
+        ? Number(view.getBigUint64(stco.start + 16 + i * 8))
+        : view.getUint32(stco.start + 16 + i * 4)
+    );
+  }
+
+  const stscCount = view.getUint32(stsc.start + 12);
+  const stscEntries = [];
+  for (let i = 0; i < stscCount; i++) {
+    stscEntries.push({
+      firstChunk: view.getUint32(stsc.start + 16 + i * 12),
+      samplesPerChunk: view.getUint32(stsc.start + 20 + i * 12),
+    });
+  }
+
+  const sampleOffsets = [];
+  let currentSampleIdx = 0;
+  for (let c = 1; c <= chunkCount; c++) {
+    let spc = 0;
+    for (let e = stscEntries.length - 1; e >= 0; e--) {
+      if (c >= stscEntries[e].firstChunk) {
+        spc = stscEntries[e].samplesPerChunk;
+        break;
+      }
+    }
+    let offsetInChunk = chunkOffsets[c - 1];
+    for (let s = 0; s < spc && currentSampleIdx < sampleCount; s++) {
+      sampleOffsets.push(offsetInChunk);
+      offsetInChunk += sampleSizes[currentSampleIdx];
+      currentSampleIdx++;
+    }
+  }
+
+  if (sampleOffsets.length !== sampleCount) {
+    throw new Error('Jumlah offset sample tidak cocok.');
+  }
+
+  let totalAacSize = 0;
+  for (const s of sampleSizes) totalAacSize += s + 7;
+  const aacBuf = new Uint8Array(totalAacSize);
+  let aacOffset = 0;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const rawLen = sampleSizes[i];
+    const srcOffset = sampleOffsets[i];
+    if (srcOffset + rawLen > buf.length) {
+      throw new Error('Offset sample MP4 melewati batas buffer.');
+    }
+
+    const frameLen = rawLen + 7;
+    aacBuf[aacOffset] = 0xff;
+    aacBuf[aacOffset + 1] = 0xf1;
+    aacBuf[aacOffset + 2] =
+      ((profile & 0x03) << 6) | ((sampleRateIdx & 0x0f) << 2) | ((channelConfig >> 2) & 0x01);
+    aacBuf[aacOffset + 3] = ((channelConfig & 0x03) << 6) | ((frameLen >> 11) & 0x03);
+    aacBuf[aacOffset + 4] = (frameLen >> 3) & 0xff;
+    aacBuf[aacOffset + 5] = ((frameLen & 0x07) << 5) | 0x1f;
+    aacBuf[aacOffset + 6] = 0xfc;
+
+    aacBuf.set(buf.subarray(srcOffset, srcOffset + rawLen), aacOffset + 7);
+    aacOffset += frameLen;
+  }
+
+  return aacBuf;
+}
+
+/**
+ * Tentukan ekstensi file berdasarkan mimeType dan mode.
+ */
+function mediaExtension(mimeType, mode = 'audio') {
+  if (mode === 'video') {
+    if (mimeType?.includes('webm')) return 'webm';
+    return 'mp4';
+  }
   if (!mimeType) return 'mp4';
   if (mimeType.includes('mp4') || mimeType.includes('m4a')) return 'm4a';
   if (mimeType.includes('webm')) return 'webm';
@@ -252,12 +484,22 @@ function audioExtension(mimeType) {
 
 // ─── Helper functions ───
 
-async function editStatus(chatId, messageId, text) {
+async function editStatus(chatId, messageId, text, replyMarkup) {
   try {
-    await api.editMessageText({ chat_id: chatId, message_id: messageId, text });
+    const params = { chat_id: chatId, message_id: messageId, text };
+    if (replyMarkup) params.reply_markup = replyMarkup;
+    await api.editMessageText(params);
   } catch {
     // Ignore edit failures
   }
+}
+
+function buildRetryMarkup(videoId, mode) {
+  return {
+    inline_keyboard: [
+      [{ text: '🔄 Coba Lagi', callback_data: `dl:${mode}:${videoId}` }],
+    ],
+  };
 }
 
 async function deleteMessageSafe(chatId, messageId) {
@@ -284,16 +526,54 @@ async function logDownload(tgId, videoId, title, itag, size, status, errorMsg) {
   }
 }
 
+export async function reportError({ handler = 'message', tgId, context, err }) {
+  const errMessage = String(err?.message ?? err ?? 'Unknown').slice(0, 500);
+  const stack = typeof err?.stack === 'string'
+    ? err.stack.split('\n').slice(0, 6).join('\n').slice(0, 1500)
+    : null;
+
+  console.error(`[${handler}] Error user=${tgId} ctx=${context}`, err);
+
+  try {
+    await db.insert(errorLogs).values({
+      handler,
+      tgId,
+      context,
+      message: errMessage,
+      stack,
+    });
+  } catch {
+    // Ignore logging failures
+  }
+
+  try {
+    await api.sendMessage({
+      chat_id: ADMIN_TG_ID,
+      text: `🚨 Error\nHandler: ${handler}\nUser: ${tgId}\nCtx: ${context}\n${errMessage}`,
+    });
+  } catch {
+    // Ignore alert delivery failures
+  }
+}
+
 /**
- * Fungsi utama: proses permintaan download audio.
+ * Fungsi utama: proses permintaan download audio atau video.
  */
-export async function handleDownload(tgId, videoId) {
-  // 1. Kirim pesan status awal
-  const statusMsg = await api.sendMessage({
-    chat_id: tgId,
-    text: '⏳ Mengambil informasi video...',
-  });
-  const statusMsgId = statusMsg.message_id;
+export async function handleDownload(tgId, videoId, options = {}) {
+  const mode = options.mode === 'video' ? 'video' : 'audio';
+  const label = mode === 'video' ? 'video' : 'audio';
+
+  // 1. Kirim atau pakai ulang pesan status
+  let statusMsgId = options.statusMsgId;
+  if (statusMsgId) {
+    await editStatus(tgId, statusMsgId, `⏳ Mengambil informasi ${label}...`);
+  } else {
+    const statusMsg = await api.sendMessage({
+      chat_id: tgId,
+      text: `⏳ Mengambil informasi ${label}...`,
+    });
+    statusMsgId = statusMsg.message_id;
+  }
 
   try {
     // 2. Ambil data player dari YouTube
@@ -301,7 +581,13 @@ export async function handleDownload(tgId, videoId) {
 
     if (!player.ok) {
       await logDownload(tgId, videoId, null, null, null, 'ip_blocked', player.reason);
-      await editStatus(tgId, statusMsgId, `❌ Gagal mengambil data video.\n${player.reason}`);
+      await editStatus(
+        tgId,
+        statusMsgId,
+        `❌ Gagal mengambil data video.\n${player.reason}\n\n` +
+        '💡 YouTube terkadang menolak permintaan sesaat — ketuk Coba Lagi di bawah.',
+        buildRetryMarkup(videoId, mode)
+      );
       return;
     }
 
@@ -310,75 +596,111 @@ export async function handleDownload(tgId, videoId) {
     const author = data.videoDetails?.author || '';
     const durationSec = Number(data.videoDetails?.lengthSeconds || 0);
 
-    // 3. Pilih stream audio terbaik
-    const audio = pickBestAudio(data.streamingData);
+    // 3. Pilih stream sesuai mode
+    const stream = pickBestStream(data.streamingData, mode);
 
-    if (!audio) {
-      await logDownload(tgId, videoId, title, null, null, 'error', 'Tidak ada stream audio ditemukan');
-      await editStatus(tgId, statusMsgId, '❌ Tidak ada stream audio yang tersedia untuk video ini.');
+    if (!stream) {
+      await logDownload(tgId, videoId, title, null, null, 'error', `Tidak ada stream ${label} ditemukan`);
+      await editStatus(
+        tgId,
+        statusMsgId,
+        mode === 'video'
+          ? '❌ Tidak ada stream video progresif (MP4) yang tersedia untuk video ini.'
+          : '❌ Tidak ada stream audio yang tersedia untuk video ini.'
+      );
       return;
     }
 
-    if (!audio.url) {
-      await logDownload(tgId, videoId, title, audio.itag, null, 'cipher', 'URL terkunci signatureCipher');
+    if (!stream.url) {
+      await logDownload(tgId, videoId, title, stream.itag, null, 'cipher', 'URL terkunci signatureCipher');
       await editStatus(tgId, statusMsgId,
-        '⚠️ URL audio video ini terkunci di balik Signature Cipher.\n' +
+        `⚠️ URL ${label} video ini terkunci di balik Signature Cipher.\n` +
         'Fitur dekripsi cipher belum tersedia. Coba video lain yang bukan musik resmi/VEVO.'
       );
       return;
     }
 
     // 4. Cek estimasi ukuran
-    if (audio.contentLength && audio.contentLength > MAX_AUDIO_BYTES) {
-      const sizeMB = (audio.contentLength / (1024 * 1024)).toFixed(1);
-      await logDownload(tgId, videoId, title, audio.itag, audio.contentLength, 'too_large', `${sizeMB} MB`);
+    if (stream.contentLength && stream.contentLength > MAX_MEDIA_BYTES) {
+      const sizeMB = (stream.contentLength / (1024 * 1024)).toFixed(1);
+      await logDownload(tgId, videoId, title, stream.itag, stream.contentLength, 'too_large', `${sizeMB} MB`);
       await editStatus(tgId, statusMsgId,
-        `❌ Audio terlalu besar (${sizeMB} MB). Batas Telegram: 50 MB.`
+        `❌ Ukuran ${label} terlalu besar (${sizeMB} MB). Batas Telegram: 50 MB.`
       );
       return;
     }
 
-    // 5. Download audio bytes
+    // 5. Download media bytes
     await editStatus(tgId, statusMsgId,
-      `⬇️ Mengunduh audio via [${clientUsed}]...\n📺 ${title}\n🎵 ${audio.mimeType}`
+      `⬇️ Mengunduh ${label} via [${clientUsed}]...\n📺 ${title}\n🎞️ ${stream.mimeType}`
     );
 
-    const audioBytes = await downloadAudioBytes(audio.url);
+    const mediaBytes = await downloadAudioBytes(stream.url);
 
-    if (audioBytes.byteLength > MAX_AUDIO_BYTES) {
-      const sizeMB = (audioBytes.byteLength / (1024 * 1024)).toFixed(1);
-      await logDownload(tgId, videoId, title, audio.itag, audioBytes.byteLength, 'too_large', `${sizeMB} MB actual`);
+    if (mediaBytes.byteLength > MAX_MEDIA_BYTES) {
+      const sizeMB = (mediaBytes.byteLength / (1024 * 1024)).toFixed(1);
+      await logDownload(tgId, videoId, title, stream.itag, mediaBytes.byteLength, 'too_large', `${sizeMB} MB actual`);
       await editStatus(tgId, statusMsgId,
-        `❌ Audio terunduh tapi terlalu besar (${sizeMB} MB). Batas Telegram: 50 MB.`
+        `❌ ${mode === 'video' ? 'Video' : 'Audio'} terunduh tapi terlalu besar (${sizeMB} MB). Batas Telegram: 50 MB.`
       );
       return;
     }
 
-    // 6. Kirim audio ke Telegram
-    await editStatus(tgId, statusMsgId, '📤 Mengirim audio ke chat...');
-
-    const ext = audioExtension(audio.mimeType);
+    // 6. Kirim ke Telegram sesuai mode
     const safeTitle = title.replace(/[<>:"/\\|?*]/g, '_').slice(0, 60);
-    const filename = `${safeTitle}.${ext}`;
 
-    await api.sendAudio({
-      chat_id: tgId,
-      audio: new InputFile(audioBytes, filename, {
-        type: audio.mimeType?.split(';')[0] || 'audio/mp4',
-      }),
-      title: title,
-      performer: author || undefined,
-      duration: durationSec > 0 ? durationSec : undefined,
-    });
+    if (mode === 'video') {
+      await editStatus(tgId, statusMsgId, '📤 Mengirim video ke chat...');
+      const ext = mediaExtension(stream.mimeType, 'video');
+      const mime = stream.mimeType?.split(';')[0] || 'video/mp4';
+
+      await api.sendVideo({
+        chat_id: tgId,
+        video: new InputFile(mediaBytes, `${safeTitle}.${ext}`, { type: mime }),
+        caption: author ? `${title}\n👤 ${author}` : title,
+        duration: durationSec > 0 ? durationSec : undefined,
+        supports_streaming: true,
+      });
+    } else {
+      let uploadBytes = mediaBytes;
+      let ext = mediaExtension(stream.mimeType, 'audio');
+      let uploadMime = stream.mimeType?.split(';')[0] || 'audio/mp4';
+
+      if (stream.isProgressive) {
+        await editStatus(tgId, statusMsgId, '🎵 Mengekstrak audio murni (AAC)...');
+        try {
+          uploadBytes = extractAacFromMp4(mediaBytes);
+          ext = 'aac';
+          uploadMime = 'audio/aac';
+        } catch (demuxErr) {
+          console.warn('[ytaudio] AAC demux fallback:', demuxErr?.message || demuxErr);
+          ext = 'm4a';
+          uploadMime = 'audio/mp4';
+        }
+      }
+
+      await editStatus(tgId, statusMsgId, '📤 Mengirim audio ke chat...');
+      await api.sendAudio({
+        chat_id: tgId,
+        audio: new InputFile(uploadBytes, `${safeTitle}.${ext}`, { type: uploadMime }),
+        title: title,
+        performer: author || undefined,
+        duration: durationSec > 0 ? durationSec : undefined,
+      });
+    }
 
     // 7. Hapus status message, log sukses
     await deleteMessageSafe(tgId, statusMsgId);
-    await logDownload(tgId, videoId, title, audio.itag, audioBytes.byteLength, 'ok', null);
+    await logDownload(tgId, videoId, title, stream.itag, mediaBytes.byteLength, 'ok', null);
 
   } catch (err) {
     await logDownload(tgId, videoId, null, null, null, 'error', String(err?.message || err).slice(0, 500));
-    await editStatus(tgId, statusMsgId,
-      `❌ Terjadi error saat memproses.\n${String(err?.message || 'Unknown error').slice(0, 200)}`
+    await editStatus(
+      tgId,
+      statusMsgId,
+      `❌ Terjadi error saat memproses.\n${String(err?.message || 'Unknown error').slice(0, 200)}\n\n` +
+      '💡 Ketuk Coba Lagi jika gangguan bersifat sementara.',
+      buildRetryMarkup(videoId, mode)
     );
     throw err;
   }
